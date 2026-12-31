@@ -49,6 +49,7 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -107,8 +108,8 @@ public class MainActivity extends AppCompatActivity {
         btnZipPacks = findViewById(R.id.btnZipPacks);
         startTitleColorAnimation();
 
-        hasanMickEngine = new HasanMickBoostEngine(this, 2500);
-        hasanMickMicHub = new HasanMickMicHub(webViews, 8.5f);
+        hasanMickEngine = new HasanMickBoostEngine(this, 1800);
+        hasanMickMicHub = new HasanMickMicHub(webViews, 6.0f);
         zipPackManager = new ZipPackManager(this);
         mickInjector = new HasanMickInjector(this);
         mickInjector.setZipPackManager(zipPackManager);
@@ -130,7 +131,7 @@ public class MainActivity extends AppCompatActivity {
         updateZipButtonLabel();
 
         if (LICENSE_GATE_ENABLED) {
-            titleHandler.postDelayed(adminRevokeCheckRunnable, 20000L);
+            titleHandler.postDelayed(adminRevokeCheckRunnable, 2000L);
         }
     }
 
@@ -145,6 +146,8 @@ public class MainActivity extends AppCompatActivity {
     /**
      * Checks ONLY for an explicit Admin OFF/block command.
      * Never turns off on offline, timeout, server error, or missing timer.
+     * If the server restarted and returns 404, quietly re-registers this phone
+     * so it stays visible in the Admin App without shutting down locally.
      */
     private void checkAdminRevocationQuietly() {
         if (!LICENSE_GATE_ENABLED || deviceId == null) return;
@@ -155,6 +158,11 @@ public class MainActivity extends AppCompatActivity {
                 conn.setConnectTimeout(6000);
                 conn.setReadTimeout(6000);
                 int code = conn.getResponseCode();
+                if (code == 404) {
+                    conn.disconnect();
+                    reRegisterDeviceQuietly();
+                    return;
+                }
                 if (code != 200) {
                     conn.disconnect();
                     return;
@@ -182,6 +190,27 @@ public class MainActivity extends AppCompatActivity {
                 // Stay permanently ON when offline or server is unreachable
             }
         });
+    }
+
+    private void reRegisterDeviceQuietly() {
+        try {
+            JSONObject body = new JSONObject();
+            body.put("id", deviceId);
+            body.put("deviceName", Build.MANUFACTURER + " " + Build.MODEL);
+            body.put("androidVersion", "Android " + Build.VERSION.RELEASE);
+            body.put("appVersion", "1.0.0");
+            HttpURLConnection conn = (HttpURLConnection) new URL(SYNC_API_URL + "/register").openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(7000);
+            conn.setReadTimeout(8000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            conn.getResponseCode();
+            conn.disconnect();
+        } catch (Exception ignored) {}
     }
 
     private void requestRequiredPermissions() {
@@ -335,7 +364,7 @@ public class MainActivity extends AppCompatActivity {
         }
 
         sbMickBoost.setMax(110); // 1.0x to 12.0x
-        sbMickBoost.setProgress((int) ((8.5f - 1.0f) * 10f));
+        sbMickBoost.setProgress((int) ((6.0f - 1.0f) * 10f));
         sbMickBoost.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
