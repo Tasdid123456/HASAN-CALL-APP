@@ -30,7 +30,12 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -38,7 +43,8 @@ import java.util.concurrent.Executors;
  * 20. AdminMainActivity.java
  * 𝗔𝗨𝗧𝗢 𝗖𝗔𝗟𝗟 𝗔𝗗𝗠𝗜𝗡 𝗛𝗔𝗦𝗔𝗡 — Shared App Icon: https://myalor-hawa.shop/uploads/1798540766_file_00000000868492119e224f6a2953e4f2.png
  * Remembers admin login permanently, shows ONLY real phones running 𝗛𝗔𝗦𝗔𝗡 𝗔𝗨𝗧𝗢 𝗖𝗔𝗟𝗟,
- * and approves devices permanently (Always ON until Admin explicitly turns OFF).
+ * filters legacy fake seed phones, preserves approved phones online & offline forever,
+ * and auto-restores missing real devices back to the server after restarts.
  */
 public class AdminMainActivity extends AppCompatActivity {
 
@@ -48,6 +54,10 @@ public class AdminMainActivity extends AppCompatActivity {
     private static final String KEY_TOKEN = "session_token";
     private static final String KEY_CACHED_DEVICES = "cached_devices_json";
     private static final String KEY_PENDING_OPS = "pending_offline_ops_json";
+    private static final String KEY_DELETED_IDS = "deleted_device_ids_json";
+    private static final Set<String> LEGACY_FAKE_IDS = new HashSet<>(Arrays.asList(
+        "DEV-8841-A", "DEV-9210-B", "DEV-3019-C", "DEV-7742-D", "DEV-5520-E"
+    ));
 
     static class DeviceRecord {
         String id;
@@ -178,22 +188,55 @@ public class AdminMainActivity extends AppCompatActivity {
         super.onPause();
     }
 
+    private boolean isLegacyFakeId(String id) {
+        return id != null && LEGACY_FAKE_IDS.contains(id.trim().toUpperCase());
+    }
+
+    private Set<String> loadDeletedIds() {
+        Set<String> out = new HashSet<>();
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREF_AUTH, MODE_PRIVATE);
+            JSONArray arr = new JSONArray(prefs.getString(KEY_DELETED_IDS, "[]"));
+            for (int i = 0; i < arr.length(); i++) {
+                String id = arr.optString(i, "");
+                if (!id.isEmpty()) out.add(id);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private void markDeviceDeleted(String id) {
+        if (id == null || id.isEmpty()) return;
+        Set<String> deleted = loadDeletedIds();
+        deleted.add(id);
+        JSONArray arr = new JSONArray();
+        for (String item : deleted) arr.put(item);
+        getSharedPreferences(PREF_AUTH, MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DELETED_IDS, arr.toString())
+            .apply();
+    }
+
     private void loadCachedDevices() {
         try {
             SharedPreferences prefs = getSharedPreferences(PREF_AUTH, MODE_PRIVATE);
             String raw = prefs.getString(KEY_CACHED_DEVICES, "[]");
             JSONArray arr = new JSONArray(raw);
+            Set<String> deleted = loadDeletedIds();
             devices.clear();
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject obj = arr.getJSONObject(i);
+                String id = obj.getString("id");
+                if (isLegacyFakeId(id) || deleted.contains(id)) continue;
                 devices.add(new DeviceRecord(
-                    obj.getString("id"),
-                    obj.optString("deviceName", obj.getString("id")),
+                    id,
+                    obj.optString("deviceName", id),
                     obj.optString("status", "pending"),
                     obj.optString("accessMode", "all_time_off"),
                     obj.optLong("remainingSeconds", 0L)
                 ));
             }
+            saveCachedDevices();
         } catch (Exception ignored) {}
     }
 
@@ -201,6 +244,7 @@ public class AdminMainActivity extends AppCompatActivity {
         try {
             JSONArray arr = new JSONArray();
             for (DeviceRecord d : devices) {
+                if (isLegacyFakeId(d.id)) continue;
                 JSONObject obj = new JSONObject();
                 obj.put("id", d.id);
                 obj.put("deviceName", d.name);
@@ -230,6 +274,9 @@ public class AdminMainActivity extends AppCompatActivity {
     }
 
     private void updateLocalDevice(String deviceId, String action, int minutes) {
+        if ("delete".equals(action)) {
+            markDeviceDeleted(deviceId);
+        }
         for (int i = 0; i < devices.size(); i++) {
             DeviceRecord d = devices.get(i);
             if (!d.id.equals(deviceId)) continue;
@@ -267,12 +314,6 @@ public class AdminMainActivity extends AppCompatActivity {
     private void logoutAdmin() {
         final String token = sessionToken;
         saveToken(null);
-        getSharedPreferences(PREF_AUTH, MODE_PRIVATE)
-            .edit()
-            .remove(KEY_CACHED_DEVICES)
-            .remove(KEY_PENDING_OPS)
-            .apply();
-        devices.clear();
         isOffline = false;
         renderDevices();
         if (token != null && !token.isEmpty()) {
@@ -282,7 +323,7 @@ public class AdminMainActivity extends AppCompatActivity {
                 } catch (Exception ignored) {}
             });
         }
-        Toast.makeText(this, "Signed out", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "Signed out (saved real phones kept)", Toast.LENGTH_SHORT).show();
         checkAuthStatusAndPrompt();
     }
 
@@ -453,22 +494,82 @@ public class AdminMainActivity extends AppCompatActivity {
     private void applyServerDeviceList(String jsonResp) throws Exception {
         JSONObject root = new JSONObject(jsonResp);
         JSONArray arr = root.getJSONArray("devices");
-        final List<DeviceRecord> next = new ArrayList<>();
+        final Set<String> deleted = loadDeletedIds();
+        final List<DeviceRecord> serverList = new ArrayList<>();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject obj = arr.getJSONObject(i);
-            next.add(new DeviceRecord(
-                obj.getString("id"),
-                obj.optString("deviceName", obj.getString("id")),
+            String id = obj.getString("id");
+            if (isLegacyFakeId(id) || deleted.contains(id)) continue;
+            serverList.add(new DeviceRecord(
+                id,
+                obj.optString("deviceName", id),
                 obj.optString("status", "pending"),
                 obj.optString("accessMode", "all_time_off"),
                 obj.optLong("remainingSeconds", 0L)
             ));
         }
         handler.post(() -> {
+            Map<String, DeviceRecord> localById = new HashMap<>();
+            for (DeviceRecord loc : devices) {
+                if (!isLegacyFakeId(loc.id) && !deleted.contains(loc.id)) {
+                    localById.put(loc.id, loc);
+                }
+            }
+            Set<String> serverIds = new HashSet<>();
+            List<DeviceRecord> merged = new ArrayList<>();
+            List<DeviceRecord> toRestore = new ArrayList<>();
+
+            for (DeviceRecord s : serverList) {
+                serverIds.add(s.id);
+                DeviceRecord loc = localById.get(s.id);
+                if (loc != null && "pending".equals(s.status) && !"pending".equals(loc.status)) {
+                    merged.add(loc);
+                    toRestore.add(loc);
+                } else {
+                    merged.add(s);
+                }
+            }
+            for (DeviceRecord loc : localById.values()) {
+                if (!serverIds.contains(loc.id)) {
+                    merged.add(loc);
+                    toRestore.add(loc);
+                }
+            }
+
             devices.clear();
-            devices.addAll(next);
+            devices.addAll(merged);
             saveCachedDevices();
             renderDevices();
+
+            if (!toRestore.isEmpty() && sessionToken != null && !sessionToken.isEmpty()) {
+                restoreMissingToServer(toRestore);
+            }
+        });
+    }
+
+    private void restoreMissingToServer(final List<DeviceRecord> toRestore) {
+        final String token = sessionToken;
+        if (token == null || token.isEmpty() || toRestore.isEmpty()) return;
+        executor.execute(() -> {
+            try {
+                JSONArray arr = new JSONArray();
+                for (DeviceRecord d : toRestore) {
+                    if (isLegacyFakeId(d.id)) continue;
+                    JSONObject obj = new JSONObject();
+                    obj.put("id", d.id);
+                    obj.put("deviceName", d.name);
+                    obj.put("status", d.status);
+                    obj.put("accessMode", d.mode);
+                    obj.put("remainingSeconds", d.remainingSeconds);
+                    arr.put(obj);
+                }
+                if (arr.length() == 0) return;
+                JSONObject payload = new JSONObject();
+                payload.put("devices", arr);
+                sendRequest("POST", SYNC_API_URL + "/restore", payload.toString(), token);
+            } catch (Exception ignored) {
+                // Keep locally saved list safe; will retry automatically next refresh
+            }
         });
     }
 
