@@ -46,6 +46,8 @@ public class AdminMainActivity extends AppCompatActivity {
     public static final String SYNC_API_URL = "https://hasan-auto-call-997.ai.studio/api/devices";
     private static final String PREF_AUTH = "hasan_admin_auth";
     private static final String KEY_TOKEN = "session_token";
+    private static final String KEY_CACHED_DEVICES = "cached_devices_json";
+    private static final String KEY_PENDING_OPS = "pending_offline_ops_json";
 
     static class DeviceRecord {
         String id;
@@ -67,6 +69,7 @@ public class AdminMainActivity extends AppCompatActivity {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private volatile String sessionToken = null;
+    private volatile boolean isOffline = false;
     private boolean authDialogOpen = false;
 
     private LinearLayout listContainer;
@@ -84,30 +87,53 @@ public class AdminMainActivity extends AppCompatActivity {
         listContainer = findViewById(R.id.llDeviceList);
 
         startTitleAnimation();
+        loadCachedDevices();
         renderDevices();
 
         SharedPreferences prefs = getSharedPreferences(PREF_AUTH, MODE_PRIVATE);
         String savedToken = prefs.getString(KEY_TOKEN, null);
         if (savedToken != null && !savedToken.trim().isEmpty()) {
             sessionToken = savedToken;
-            tvSummary.setText("Saved login active · Syncing live phones...");
-            fetchDevicesFromServer();
+            syncPendingAndFetch();
         } else {
             checkAuthStatusAndPrompt();
         }
 
         findViewById(R.id.btnAdminApproveAll).setOnClickListener(v -> {
             if (!ensureLoggedIn()) return;
+            for (DeviceRecord d : devices) {
+                if ("pending".equals(d.status)) {
+                    d.status = "active";
+                    d.mode = "all_time_on";
+                    d.remainingSeconds = 0L;
+                }
+            }
+            saveCachedDevices();
+            renderDevices();
             runAdminMutation("POST", SYNC_API_URL + "/approve-all", "{}", "All pending phones approved (Always ON)");
         });
 
         findViewById(R.id.btnAdminAllOn).setOnClickListener(v -> {
             if (!ensureLoggedIn()) return;
+            for (DeviceRecord d : devices) {
+                d.status = "active";
+                d.mode = "all_time_on";
+                d.remainingSeconds = 0L;
+            }
+            saveCachedDevices();
+            renderDevices();
             runAdminMutation("POST", SYNC_API_URL + "/bulk", "{\"mode\":\"all_time_on\"}", "All phones set to Always ON");
         });
 
         findViewById(R.id.btnAdminAllOff).setOnClickListener(v -> {
             if (!ensureLoggedIn()) return;
+            for (DeviceRecord d : devices) {
+                d.status = "blocked";
+                d.mode = "all_time_off";
+                d.remainingSeconds = 0L;
+            }
+            saveCachedDevices();
+            renderDevices();
             runAdminMutation("POST", SYNC_API_URL + "/bulk", "{\"mode\":\"all_time_off\"}", "All phones turned OFF");
         });
 
@@ -115,7 +141,7 @@ public class AdminMainActivity extends AppCompatActivity {
 
         tvSummary.setOnClickListener(v -> {
             if (sessionToken == null || sessionToken.isEmpty()) checkAuthStatusAndPrompt();
-            else fetchDevicesFromServer();
+            else syncPendingAndFetch();
         });
 
         handler.postDelayed(new Runnable() {
@@ -129,10 +155,103 @@ public class AdminMainActivity extends AppCompatActivity {
                         changed = true;
                     }
                 }
-                if (changed) renderDevices();
+                if (changed) {
+                    saveCachedDevices();
+                    renderDevices();
+                }
                 handler.postDelayed(this, 1000L);
             }
         }, 1000L);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (sessionToken != null && !sessionToken.isEmpty()) {
+            syncPendingAndFetch();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        saveCachedDevices();
+        super.onPause();
+    }
+
+    private void loadCachedDevices() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREF_AUTH, MODE_PRIVATE);
+            String raw = prefs.getString(KEY_CACHED_DEVICES, "[]");
+            JSONArray arr = new JSONArray(raw);
+            devices.clear();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.getJSONObject(i);
+                devices.add(new DeviceRecord(
+                    obj.getString("id"),
+                    obj.optString("deviceName", obj.getString("id")),
+                    obj.optString("status", "pending"),
+                    obj.optString("accessMode", "all_time_off"),
+                    obj.optLong("remainingSeconds", 0L)
+                ));
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void saveCachedDevices() {
+        try {
+            JSONArray arr = new JSONArray();
+            for (DeviceRecord d : devices) {
+                JSONObject obj = new JSONObject();
+                obj.put("id", d.id);
+                obj.put("deviceName", d.name);
+                obj.put("status", d.status);
+                obj.put("accessMode", d.mode);
+                obj.put("remainingSeconds", d.remainingSeconds);
+                arr.put(obj);
+            }
+            getSharedPreferences(PREF_AUTH, MODE_PRIVATE)
+                .edit()
+                .putString(KEY_CACHED_DEVICES, arr.toString())
+                .apply();
+        } catch (Exception ignored) {}
+    }
+
+    private void enqueueOfflineOp(String method, String url, String jsonBody) {
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREF_AUTH, MODE_PRIVATE);
+            JSONArray queue = new JSONArray(prefs.getString(KEY_PENDING_OPS, "[]"));
+            JSONObject op = new JSONObject();
+            op.put("method", method);
+            op.put("url", url);
+            op.put("body", jsonBody == null ? "" : jsonBody);
+            queue.put(op);
+            prefs.edit().putString(KEY_PENDING_OPS, queue.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    private void updateLocalDevice(String deviceId, String action, int minutes) {
+        for (int i = 0; i < devices.size(); i++) {
+            DeviceRecord d = devices.get(i);
+            if (!d.id.equals(deviceId)) continue;
+            if ("delete".equals(action)) {
+                devices.remove(i);
+            } else if ("all_time_on".equals(action) || "approve".equals(action)) {
+                d.status = "active";
+                d.mode = "all_time_on";
+                d.remainingSeconds = 0L;
+            } else if ("all_time_off".equals(action)) {
+                d.status = "blocked";
+                d.mode = "all_time_off";
+                d.remainingSeconds = 0L;
+            } else if ("set_duration".equals(action)) {
+                d.status = "active";
+                d.mode = "timed";
+                d.remainingSeconds = Math.max(10, minutes) * 60L;
+            }
+            break;
+        }
+        saveCachedDevices();
+        renderDevices();
     }
 
     private void saveToken(String token) {
@@ -148,7 +267,13 @@ public class AdminMainActivity extends AppCompatActivity {
     private void logoutAdmin() {
         final String token = sessionToken;
         saveToken(null);
+        getSharedPreferences(PREF_AUTH, MODE_PRIVATE)
+            .edit()
+            .remove(KEY_CACHED_DEVICES)
+            .remove(KEY_PENDING_OPS)
+            .apply();
         devices.clear();
+        isOffline = false;
         renderDevices();
         if (token != null && !token.isEmpty()) {
             executor.execute(() -> {
@@ -170,7 +295,9 @@ public class AdminMainActivity extends AppCompatActivity {
     }
 
     private void checkAuthStatusAndPrompt() {
-        tvSummary.setText("Checking server login status...");
+        if (devices.isEmpty()) {
+            tvSummary.setText("Checking server login status...");
+        }
         executor.execute(() -> {
             boolean needsSetup = false;
             try {
@@ -223,7 +350,7 @@ public class AdminMainActivity extends AppCompatActivity {
                 saveToken(token);
                 handler.post(() -> {
                     Toast.makeText(this, "Signed in permanently", Toast.LENGTH_SHORT).show();
-                    fetchDevicesFromServer();
+                    syncPendingAndFetch();
                 });
             } catch (Exception e) {
                 handler.post(() -> {
@@ -235,21 +362,64 @@ public class AdminMainActivity extends AppCompatActivity {
         });
     }
 
-    private void fetchDevicesFromServer() {
+    private void syncPendingAndFetch() {
         final String token = sessionToken;
-        if (token == null) return;
+        if (token == null || token.isEmpty()) return;
         executor.execute(() -> {
             try {
+                SharedPreferences prefs = getSharedPreferences(PREF_AUTH, MODE_PRIVATE);
+                JSONArray queue = new JSONArray(prefs.getString(KEY_PENDING_OPS, "[]"));
+                if (queue.length() > 0) {
+                    JSONArray remaining = new JSONArray();
+                    Exception firstNetworkError = null;
+                    for (int i = 0; i < queue.length(); i++) {
+                        JSONObject op = queue.getJSONObject(i);
+                        if (firstNetworkError != null) {
+                            remaining.put(op);
+                            continue;
+                        }
+                        try {
+                            String bodyStr = op.optString("body", "");
+                            sendRequest(
+                                op.getString("method"),
+                                op.getString("url"),
+                                bodyStr.isEmpty() ? null : bodyStr,
+                                token
+                            );
+                        } catch (Exception opErr) {
+                            String msg = opErr.getMessage();
+                            if ("Session expired".equals(msg)) {
+                                for (int j = i; j < queue.length(); j++) {
+                                    remaining.put(queue.getJSONObject(j));
+                                }
+                                prefs.edit().putString(KEY_PENDING_OPS, remaining.toString()).apply();
+                                throw opErr;
+                            }
+                            if (msg != null && msg.startsWith("HTTP 4")) {
+                                continue;
+                            }
+                            remaining.put(op);
+                            firstNetworkError = opErr;
+                        }
+                    }
+                    if (remaining.length() == 0) {
+                        prefs.edit().remove(KEY_PENDING_OPS).apply();
+                    } else {
+                        prefs.edit().putString(KEY_PENDING_OPS, remaining.toString()).apply();
+                    }
+                    if (firstNetworkError != null) {
+                        throw firstNetworkError;
+                    }
+                }
                 String resp = sendRequest("GET", SYNC_API_URL, null, token);
+                isOffline = false;
                 applyServerDeviceList(resp);
             } catch (Exception e) {
                 if ("Session expired".equals(e.getMessage())) {
                     handler.post(() -> checkAuthStatusAndPrompt());
                 } else {
-                    handler.post(() -> {
-                        tvSummary.setText("Offline / Retry · Tap to refresh (" + devices.size() + " cached)");
-                        Toast.makeText(this, "Sync failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();
-                    });
+                    isOffline = true;
+                    handler.post(this::renderDevices);
                 }
             }
         });
@@ -261,13 +431,20 @@ public class AdminMainActivity extends AppCompatActivity {
         executor.execute(() -> {
             try {
                 String resp = sendRequest(method, url, jsonBody, token);
+                isOffline = false;
                 applyServerDeviceList(resp);
                 handler.post(() -> Toast.makeText(this, successMsg, Toast.LENGTH_SHORT).show());
             } catch (Exception e) {
                 if ("Session expired".equals(e.getMessage())) {
+                    enqueueOfflineOp(method, url, jsonBody);
                     handler.post(() -> checkAuthStatusAndPrompt());
                 } else {
-                    handler.post(() -> Toast.makeText(this, "Action failed: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+                    isOffline = true;
+                    enqueueOfflineOp(method, url, jsonBody);
+                    handler.post(() -> {
+                        renderDevices();
+                        Toast.makeText(this, "Saved offline · Will sync when online", Toast.LENGTH_SHORT).show();
+                    });
                 }
             }
         });
@@ -290,6 +467,7 @@ public class AdminMainActivity extends AppCompatActivity {
         handler.post(() -> {
             devices.clear();
             devices.addAll(next);
+            saveCachedDevices();
             renderDevices();
         });
     }
@@ -330,18 +508,30 @@ public class AdminMainActivity extends AppCompatActivity {
         return sb.toString();
     }
 
+    private int getPendingOpCount() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREF_AUTH, MODE_PRIVATE);
+            return new JSONArray(prefs.getString(KEY_PENDING_OPS, "[]")).length();
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
     private void renderDevices() {
         int pending = 0, active = 0;
         for (DeviceRecord d : devices) {
             if ("pending".equals(d.status)) pending++;
             if ("active".equals(d.status)) active++;
         }
-        tvSummary.setText("Real Phones: " + devices.size() + " · Pending: " + pending + " · ON: " + active + " (Tap to Refresh)");
+        int queued = getPendingOpCount();
+        String modeTag = isOffline ? "OFFLINE SAVED" : "LIVE";
+        String queueTag = queued > 0 ? (" · Queued: " + queued) : "";
+        tvSummary.setText(modeTag + ": " + devices.size() + " · Pending: " + pending + " · ON: " + active + queueTag + " (Tap to Refresh)");
 
         listContainer.removeAllViews();
         if (devices.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("No real phones registered yet.\n\nInstall & open the Main App on a phone to see it appear here automatically. No random or fake phones are listed.");
+            empty.setText("No real phones registered yet.\n\nInstall & open the Main App on a phone to see it appear here automatically. Saved approved phones stay visible even offline.");
             empty.setTextColor(Color.parseColor("#94A3B8"));
             empty.setTextSize(13f);
             empty.setGravity(Gravity.CENTER);
@@ -379,16 +569,28 @@ public class AdminMainActivity extends AppCompatActivity {
             actions.setPadding(0, 12, 0, 0);
 
             if ("pending".equals(d.status)) {
-                actions.addView(makeBtn("APPROVE", "#16A34A", v ->
-                    runAdminMutation("POST", SYNC_API_URL + "/" + d.id + "/approve", "{}", d.name + " approved permanently")));
+                actions.addView(makeBtn("APPROVE", "#16A34A", v -> {
+                    if (!ensureLoggedIn()) return;
+                    updateLocalDevice(d.id, "approve", 0);
+                    runAdminMutation("POST", SYNC_API_URL + "/" + d.id + "/approve", "{}", d.name + " approved permanently");
+                }));
             }
-            actions.addView(makeBtn("ON", "#059669", v ->
-                runAdminMutation("PATCH", SYNC_API_URL + "/" + d.id, "{\"action\":\"all_time_on\"}", d.name + " set Always ON")));
-            actions.addView(makeBtn("OFF", "#DC2626", v ->
-                runAdminMutation("PATCH", SYNC_API_URL + "/" + d.id, "{\"action\":\"all_time_off\"}", d.name + " turned OFF")));
+            actions.addView(makeBtn("ON", "#059669", v -> {
+                if (!ensureLoggedIn()) return;
+                updateLocalDevice(d.id, "all_time_on", 0);
+                runAdminMutation("PATCH", SYNC_API_URL + "/" + d.id, "{\"action\":\"all_time_on\"}", d.name + " set Always ON");
+            }));
+            actions.addView(makeBtn("OFF", "#DC2626", v -> {
+                if (!ensureLoggedIn()) return;
+                updateLocalDevice(d.id, "all_time_off", 0);
+                runAdminMutation("PATCH", SYNC_API_URL + "/" + d.id, "{\"action\":\"all_time_off\"}", d.name + " turned OFF");
+            }));
             actions.addView(makeBtn("TIME", "#0284C7", v -> showDeviceControlDialog(d)));
-            actions.addView(makeBtn("DEL", "#475569", v ->
-                runAdminMutation("DELETE", SYNC_API_URL + "/" + d.id, null, d.name + " removed")));
+            actions.addView(makeBtn("DEL", "#475569", v -> {
+                if (!ensureLoggedIn()) return;
+                updateLocalDevice(d.id, "delete", 0);
+                runAdminMutation("DELETE", SYNC_API_URL + "/" + d.id, null, d.name + " removed");
+            }));
 
             row.addView(title);
             row.addView(sub);
@@ -430,14 +632,22 @@ public class AdminMainActivity extends AppCompatActivity {
             .setMessage("By default approved phones stay ON forever until you turn them OFF. Optionally set a manual timer below:")
             .setView(input)
             .setPositiveButton("Set Timer", (dialog, which) -> {
+                if (!ensureLoggedIn()) return;
                 int mins = 10;
                 try { mins = Math.max(10, Integer.parseInt(input.getText().toString().trim())); } catch (Exception ignored) {}
+                updateLocalDevice(d.id, "set_duration", mins);
                 runAdminMutation("PATCH", SYNC_API_URL + "/" + d.id, "{\"action\":\"set_duration\",\"minutes\":" + mins + "}", "Timer set: " + mins + " min");
             })
-            .setNeutralButton("Always ON", (dialog, which) ->
-                runAdminMutation("PATCH", SYNC_API_URL + "/" + d.id, "{\"action\":\"all_time_on\"}", d.name + " set Always ON"))
-            .setNegativeButton("Turn OFF", (dialog, which) ->
-                runAdminMutation("PATCH", SYNC_API_URL + "/" + d.id, "{\"action\":\"all_time_off\"}", d.name + " turned OFF"))
+            .setNeutralButton("Always ON", (dialog, which) -> {
+                if (!ensureLoggedIn()) return;
+                updateLocalDevice(d.id, "all_time_on", 0);
+                runAdminMutation("PATCH", SYNC_API_URL + "/" + d.id, "{\"action\":\"all_time_on\"}", d.name + " set Always ON");
+            })
+            .setNegativeButton("Turn OFF", (dialog, which) -> {
+                if (!ensureLoggedIn()) return;
+                updateLocalDevice(d.id, "all_time_off", 0);
+                runAdminMutation("PATCH", SYNC_API_URL + "/" + d.id, "{\"action\":\"all_time_off\"}", d.name + " turned OFF");
+            })
             .show();
     }
 
